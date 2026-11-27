@@ -493,8 +493,7 @@ struct Msg: Codable, Identifiable, Equatable, Sendable {
 
     var timestampText: String {
         let raw = ts > 10_000_000_000 ? Double(ts) / 1000 : Double(ts)
-        return Date(timeIntervalSince1970: raw)
-            .formatted(date: .omitted, time: .shortened)
+        return LocalAITools.format(Date(timeIntervalSince1970: raw), "M月d日 HH:mm")
     }
 
     var date: Date {
@@ -904,6 +903,39 @@ final class ChatStore: ObservableObject {
         // 表情反应失败或变慢不能再挡住聊天记录；消息先显示，再补反应。
         Task { await pullReactions() }
         Task { await pullActivities() }
+    }
+
+    /// 在服务器上搜全部聊天记录（不受本地已加载窗口限制）。
+    func searchAllMessages(_ query: String) async -> [Msg] {
+        guard localPeer == nil, let base else { return [] }
+        var c = URLComponents(url: base.appendingPathComponent("api/messages"), resolvingAgainstBaseURL: false)!
+        c.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "limit", value: "300")]
+        var request = URLRequest(url: c.url!, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.timeoutInterval = 10
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let list = try? JSONDecoder().decode([Msg].self, from: data) else { return [] }
+        let q = query.lowercased()
+        return list.filter { $0.text.lowercased().contains(q) }
+    }
+
+    /// 把已加载窗口往上补到包含 id 那条为止（搜索结果跳转用）。
+    func loadMessagesBack(to id: Int) async {
+        guard localPeer == nil, let base, let oldest = msgs.first?.id, id < oldest else { return }
+        var c = URLComponents(url: base.appendingPathComponent("api/messages"), resolvingAgainstBaseURL: false)!
+        c.queryItems = [
+            URLQueryItem(name: "since", value: String(max(0, id - 1))),
+            URLQueryItem(name: "before", value: String(oldest)),
+        ]
+        var request = URLRequest(url: c.url!, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.timeoutInterval = 15
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let list = try? JSONDecoder().decode([Msg].self, from: data) else { return }
+        let older = list.filter { $0.id < oldest && $0.id >= id }
+            .sorted { $0.ts != $1.ts ? $0.ts < $1.ts : $0.id < $1.id }
+        guard !older.isEmpty else { return }
+        msgs.insert(contentsOf: older, at: 0)
     }
 
     /// 往上翻加载更早的一页：取已加载窗口之前 50 条，插到队首。返回实际取到的条数。
@@ -3609,7 +3641,7 @@ private struct LocalAIMessageBubble: View, Equatable {
                         .modifier(BubbleGlass(shape: Capsule()))
                 }
 
-                Text(message.createdAt.formatted(date: .omitted, time: .shortened))
+                Text(LocalAITools.format(message.createdAt, "M月d日 HH:mm"))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary.opacity(0.78))
                     .padding(.horizontal, 4)
@@ -7484,7 +7516,7 @@ struct AddedAIChatView: View {
         if let wire = message.wireText, let pat = PatInfo.parse(wire) {
             PatSystemRow(
                 info: pat,
-                timestamp: message.createdAt.formatted(date: .omitted, time: .shortened),
+                timestamp: LocalAITools.format(message.createdAt, "M月d日 HH:mm"),
                 onEdit: {}
             )
         } else {
@@ -10131,7 +10163,8 @@ struct ChatView: View {
                     hiddenThroughID: $hiddenThroughID,
                     groupMembers: groupMembers,
                     onCreateGroup: onCreateGroup,
-                    onJumpToMessage: { jumpToMessageID = $0 }
+                    onJumpToMessage: { jumpToMessageID = $0 },
+                    remoteSearch: { await store.searchAllMessages($0) }
                 )
             }
         }
@@ -10526,6 +10559,16 @@ struct ChatView: View {
                 }
                 .onChange(of: jumpToMessageID) { _, id in
                     guard let id else { return }
+                    if !store.msgs.contains(where: { $0.id == id }) {
+                        Task { @MainActor in
+                            await store.loadMessagesBack(to: id)
+                            guard store.msgs.contains(where: { $0.id == id }) else { jumpToMessageID = nil; return }
+                            jumpToMessageID = nil
+                            await Task.yield()
+                            jumpToMessageID = id
+                        }
+                        return
+                    }
                     if !timelineMessages.contains(where: { $0.id == id }),
                        let index = store.msgs.firstIndex(where: { $0.id == id }) {
                         timelineLimit = max(timelineLimit, store.msgs.count - index)
@@ -13823,6 +13866,7 @@ private struct ChatDetailsView: View {
     let groupMembers: [AIConversation]
     let onCreateGroup: (AIConversation) -> Void
     let onJumpToMessage: (Int) -> Void
+    var remoteSearch: ((String) async -> [Msg])? = nil
 
     @AppStorage("assistantRemark") private var assistantRemark = "助手"
     @AppStorage("claudeMuted") private var isMuted = false
@@ -13940,7 +13984,7 @@ private struct ChatDetailsView: View {
         }
         .sheet(isPresented: $showingSearch) {
             NavigationStack {
-                ChatSearchView(messages: messages.filter { $0.id > hiddenThroughID }) { id in
+                ChatSearchView(messages: messages.filter { $0.id > hiddenThroughID }, hiddenThroughID: hiddenThroughID, remoteSearch: remoteSearch) { id in
                     showingSearch = false
                     onJumpToMessage(id)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { dismiss() }
@@ -14034,13 +14078,19 @@ private struct ChatSearchView: View {
     @AppStorage("myNickname") private var myNickname = "我"
     @AppStorage("assistantRemark") private var assistantRemark = "助手"
     let messages: [Msg]
+    var hiddenThroughID = 0
+    var remoteSearch: ((String) async -> [Msg])? = nil
     let onSelect: (Int) -> Void
     @State private var query = ""
+    @State private var remote: [Msg] = []
 
     private var matches: [Msg] {
         let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return [] }
-        return messages.filter { $0.text.localizedCaseInsensitiveContains(value) }
+        let local = messages.filter { $0.text.localizedCaseInsensitiveContains(value) }
+        let known = Set(local.map(\.id))
+        let extra = remote.filter { $0.id > hiddenThroughID && !known.contains($0.id) }
+        return (local + extra).sorted { $0.id < $1.id }
     }
 
     var body: some View {
@@ -14070,6 +14120,15 @@ private struct ChatSearchView: View {
             .background(Color.black.opacity(0.64))
         }
         .searchable(text: $query, prompt: "搜索聊天内容")
+        .task(id: query) {
+            let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, let remoteSearch else { remote = []; return }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            let found = await remoteSearch(value)
+            guard !Task.isCancelled else { return }
+            remote = found
+        }
         .navigationTitle("查找聊天内容")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
