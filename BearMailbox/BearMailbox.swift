@@ -493,7 +493,7 @@ struct Msg: Codable, Identifiable, Equatable, Sendable {
 
     var timestampText: String {
         let raw = ts > 10_000_000_000 ? Double(ts) / 1000 : Double(ts)
-        return LocalAITools.format(Date(timeIntervalSince1970: raw), "M月d日 HH:mm")
+        return LocalAITools.format(Date(timeIntervalSince1970: raw), "M/d HH:mm")
     }
 
     var date: Date {
@@ -3641,7 +3641,7 @@ private struct LocalAIMessageBubble: View, Equatable {
                         .modifier(BubbleGlass(shape: Capsule()))
                 }
 
-                Text(LocalAITools.format(message.createdAt, "M月d日 HH:mm"))
+                Text(LocalAITools.format(message.createdAt, "M/d HH:mm"))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary.opacity(0.78))
                     .padding(.horizontal, 4)
@@ -7516,7 +7516,7 @@ struct AddedAIChatView: View {
         if let wire = message.wireText, let pat = PatInfo.parse(wire) {
             PatSystemRow(
                 info: pat,
-                timestamp: LocalAITools.format(message.createdAt, "M月d日 HH:mm"),
+                timestamp: LocalAITools.format(message.createdAt, "M/d HH:mm"),
                 onEdit: {}
             )
         } else {
